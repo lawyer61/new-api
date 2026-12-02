@@ -1,5 +1,70 @@
 # Implementation Notes
 
+## 2026-12-02 upstream sync and plugin/fallback integration
+
+### Design decisions
+- Fast-forwarded local `main` to the existing remote fork `5720a98e3bb1a23e894e62de4c1f946cbb43c751`, then merged canonical upstream `16369071a17e9a34615d5fb6068a215ef25bd6c6` (64 upstream commits). No history rewrite or blanket ours/theirs resolution.
+- Scheduled run [46745265182](https://github.com/lawyer61/new-api/actions/runs/46745265182) failed on four source conflicts, not token permissions: `main.go`, `relay/common/relay_info.go`, `router/api-router.go`, `service/relay_error.go`. The large upstream plugin expansion changed startup, channel metadata, route registration and error-log ownership at existing fork seams.
+- Follow upstream's new synchronous initial plugin load, removing the fork's duplicate load and obsolete automatic-balance call. Extend existing `IDLE_DB_MODE` guards to node-sync polling and plugin credential refresh. Keep startup loads, authentication cleanup and pending billing flushes.
+- Keep one fallback route registration beside the existing registrar calls. Put the public-model error-log adjustment into upstream's new shared `RecordRelayErrorLog`, rather than maintaining the old copied logging body.
+- Reuse upstream channel filters, normalized Playground paths and reply/report wrapper for fallback attempts. Match channel routes against the concrete fallback target while retaining the public alias for pricing, request-plugin scope and logs. No separate scheduler, plugin pipeline or merge-policy abstraction.
+- Keep the previous isolated fallback translation resource. All seven base locale files remain byte-identical to this upstream; no new translation edits or UI components.
+
+### Modules
+- `main.go`: retains one initial plugin load and guards the new background database work in idle mode.
+- `router/api-router.go`, `service/relay_error.go`: minimal fallback registration/public-name integration with the new upstream structure.
+- `controller/fallback_relay.go`, `service/fallback_model.go`: reuse upstream reply checks and channel route/provider filters, including disabled provider routes and `/pg/` normalization.
+- `relay/common/relay_info.go`, `relay/channel/{advancedcustom,providerplugin}/adaptor.go`: separate public model identity from per-attempt route matching.
+- `controller/fallback_relay_test.go`: extend the existing real-HTTP regression into four cases (ordinary, Advanced Custom, Playground and provider Playground), including model mapping, channel-bound reply masking and skipping a disabled provider route. No new test file.
+- `controller/model_list_test.go`: disable metric recording only in the existing relay fixture and restore its setting afterward; prevents process-global fallback samples contaminating upstream model-square assertions. Production metric behavior is unchanged.
+- New upstream `pluginkit/` remains independently buildable alongside `relaykit/` and `tokenkit/`; plugin contract documents moved there upstream.
+
+### How to run
+```bash
+# Root/tokenkit: Go 1.26.10 selected by go.mod; relaykit/pluginkit: Go 1.25.1.
+env -u GOROOT GOWORK=off go vet ./...
+env -u GOROOT GOWORK=off make test
+for mod in relaykit tokenkit pluginkit; do
+  (cd "$mod" && env -u GOROOT GOWORK=off go vet ./... && env -u GOROOT GOWORK=off go build ./...)
+done
+# Bun 1.4.4; compatible Node 24.23.0 on PATH for jsdom 30 / undici 8.
+(cd web && bun install --frozen-lockfile && bun check -b && bun run test -- --maxWorkers=3 && bun run build && bun run i18n:sync)
+env -u GOROOT GOWORK=off CGO_ENABLED=0 GOEXPERIMENT=greenteagc go build -pgo="$(env -u GOROOT GOWORK=off go list -m -f '{{.Dir}}' github.com/MoeForge/moejs)/default.pgo" -ldflags '-s -w' -o /tmp/new-api-sync-20261202/current-with-web .
+/root/.local/bin/actionlint .github/workflows/upstream-sync-and-ghcr.yml
+# Isolated local databases; no deployment data.
+source /tmp/new-api-sync-20261202/env.sh
+TEST_MYSQL_DSN="$MYSQL_MODEL_DSN" TEST_POSTGRES_DSN="$POSTGRES_MODEL_DSN" env -u GOROOT GOWORK=off go test -count=1 ./model
+TEST_MYSQL_DSN="$MYSQL_CONTROLLER_DSN" TEST_POSTGRES_DSN="$POSTGRES_CONTROLLER_DSN" AUDIT_MYSQL_DSN="$MYSQL_CONTROLLER_DSN" AUDIT_POSTGRES_DSN="$POSTGRES_CONTROLLER_DSN" env -u GOROOT GOWORK=off go test -count=1 ./controller
+# Disposable probes and logs are outside Git under /tmp/new-api-sync-20261202.
+# verify_startup.py: fresh + rc.52 + prior remote fork, each started repeatedly.
+# verify_idle.py: actual startup/plugin loading/chat relay/billing flush and 65s idle windows.
+```
+
+### Implemented
+- Resolved all four source conflicts while retaining upstream provider/request plugins, security fixes, fallback APIs and idle-mode behavior.
+- Fixed semantic merge gaps not detected by textual merge: fallback replies now run the upstream plugin wrapper; Advanced Custom/provider route matching uses the fallback target; Playground filtering and disabled provider routes follow upstream rules.
+- Kept the existing PAT-backed automatic sync and single push-triggered GHCR publication workflow unchanged. Genuine future source conflicts still stop for review.
+
+### Not implemented / known limitations
+- This reduces repeated divergence; it cannot guarantee conflict-free future source updates. No automatic conflict swallowing or unrelated redesign.
+- Authentication review covers the upstream increment, not a full-project ASVS certification; existing registration-email verification mechanisms were not redesigned. Preserved reset-token single consumption, exact account lookup, deleted-user token rejection and plugin-flow replay/expiry protections. References: [OWASP ASVS 5.0.0](https://asvs.owasp.org/), [Authentication](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html), [Session Management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html).
+- Database runs use the versions below, not every minimum supported engine version. Upstream's new task-query code avoids MySQL grouped/limited `IN` subqueries; no new minimum-version-specific SQL or driver upgrade was introduced by the fork integration.
+
+### Observed results
+- Final root vet, all four module test suites, standalone module vet/build and CI-equivalent CGO-disabled/PGO production build passed. Full controller suite with real three-database fixtures passed (66.462s); full model matrix passed (11.967s).
+- Frontend frozen install, native typecheck (1,508 files), all 239 test files / 2,936 tests and production build passed. The original Node 22.13.1 could not load current jsdom/undici; installing Node 24.23.0 outside the repository fixed the test environment without changing dependency metadata.
+- Four focused fallback integration cases passed after the fixes; before the integration, ordinary fallback bypassed reply masking and route-filtered cases failed. The full-suite model-square failure was reproduced as shared metric-state contamination, not changed group permissions; fixture isolation restored the full suite.
+- Actual engines: SQLite 3.50.4 through the application driver (CLI 3.41.2), MySQL 8.0.46-0ubuntu0.24.04.4, PostgreSQL 16.15-0ubuntu0.24.04.1. Fresh, latest release `v1.0.0-rc.52` and prior remote fork `5720a98e3` startup/upgrade scenarios passed on all three; each baseline and merged version started at least twice. Preserved main/log markers, token defaults, >64 KiB plugin source, existing indexes/constraints and audit index order. Verified the new `(type,id)` system-task index and one-time sensitive-word migration without duplication. Separate MySQL/PostgreSQL log databases were included.
+- Initial MySQL startup exceeded the init script's wait, but the server became ready; verified readiness rather than starting another server. The disposable SQL CLI probe required `--raw` to read JSON backslashes correctly; corrected only that off-repo harness and reran affected MySQL/PostgreSQL cases.
+- All nine actual-process idle scenarios passed. During 65-second windows, SQL counts for true/false/unset were SQLite `0/371/371`, MySQL `0/374/374`, PostgreSQL `0/374/375`. Initial options/channels/persisted plugins, real chat relay and queued billing flush passed; observations are bounded, not an indefinite zero-SQL guarantee.
+- The final CGO-disabled/PGO binary with rebuilt frontend also passed startup, persisted-plugin loading, chat relay, queued billing flush and a 65-second zero-idle-SQL window on all three engines.
+- Seven base locale blobs match upstream, 154 fork translations remain unchanged, i18n has zero missing/extra keys. Existing untranslated warnings remain unchanged (Japanese 4, Russian 5, simplified Chinese 3). Actionlint and Git whitespace/conflict checks passed.
+
+### Other things that user need to note
+- `.github.env`, `task_mitigate_db_access.md`, pre-existing root npm artifacts and the core dump remain outside Git; `.gitignore` is unchanged. No credential or local test artifact is staged. No Git configuration was changed.
+- The repository's existing Actions push job builds/publishes the image; the remote run and published image revision are verified separately at delivery.
+- Local ctx history search is unavailable (no verified/importable index); supplied context, Git history and existing implementation notes provided prior decisions. No disk cleanup was needed this time.
+
 ## 2026-11-06 upstream sync and conflict reduction
 
 ### Design decisions

@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 
@@ -251,11 +252,15 @@ func ChannelSupportsRequestPath(channel *model.Channel, requestPath string, requ
 	if channel == nil {
 		return false
 	}
-	if requestPath == "" || channel.Type != constant.ChannelTypeAdvancedCustom {
+	if requestPath == "" {
 		return true
 	}
-	config := channel.GetOtherSettings().AdvancedCustom
-	return config != nil && config.SupportsPathForModel(requestPath, requestModel)
+	requestPath = common.NormalizeRelayPath(requestPath)
+	matches, _ := model.ChannelSatisfiesFilters(channel, requestModel, []dto.ChannelFilter{
+		{Kind: dto.FilterRequestPath, RequestPath: requestPath},
+		{Kind: dto.FilterTaskPluginIdentity, RequestPath: requestPath},
+	})
+	return matches
 }
 
 func enabledChannelModelNames() (map[string]struct{}, error) {

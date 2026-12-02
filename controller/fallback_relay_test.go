@@ -14,16 +14,21 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	apptypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestRunFallbackRelayTriesConfiguredAttemptsUntilSuccess(t *testing.T) {
@@ -219,99 +224,107 @@ func TestRunFallbackRelaySendsRealOpenAIRequestsThroughConfiguredAttempts(t *tes
 }
 
 func TestRelayUsesFallbackModelSelectedByDistributor(t *testing.T) {
-	db := setupModelListControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.Token{}))
-	require.NoError(t, db.Create(&model.User{
-		Id:       1001,
-		Username: "fallback-entry-user",
-		Status:   common.UserStatusEnabled,
-		Group:    "default",
-		Quota:    1000,
-	}).Error)
-	storedQuota, err := model.GetUserQuota(1001, true)
+	plugin, err := jsplugin.DefaultRegistry.Register(`
+export const meta = {apiVersion: 1, key: "fallback-integration", name: "Fallback integration", version: "1.0.0", author: {name: "Test"}, models: ["channel-model"], relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/v1/chat/completions", models: ["channel-model"]}]};
+export function reply(ctx, res) {
+  return {action: "continue", mask: res.outputs.map(output => ({index: output.index, start: 0, end: output.text.length}))};
+}`, jsplugin.Options{})
 	require.NoError(t, err)
-	require.Equal(t, 1000, storedQuota)
-	service.InitHttpClient()
-
-	originalMemoryCacheEnabled := common.MemoryCacheEnabled
-	originalRetryTimes := common.RetryTimes
-	common.MemoryCacheEnabled = false
-	common.RetryTimes = 1
-	t.Cleanup(func() {
-		common.MemoryCacheEnabled = originalMemoryCacheEnabled
-		common.RetryTimes = originalRetryTimes
-	})
-
-	originalModelRatios := ratio_setting.ModelRatio2JSONString()
-	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"auto":0}`))
-	t.Cleanup(func() {
-		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(originalModelRatios))
-	})
-
-	var upstreamBodies []string
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		upstreamBodies = append(upstreamBodies, string(body))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"id": "chatcmpl-fallback-entry-test",
-			"object": "chat.completion",
-			"created": 1710000000,
-			"model": "mapped-fallback",
-			"choices": [{
-				"index": 0,
-				"message": {"role": "assistant", "content": "pong"},
-				"finish_reason": "stop"
-			}],
-			"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-		}`))
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+	savedInstances := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		if key == request_plugin_setting.InstancesOption {
+			savedInstances[key] = value
+		}
+		return nil
 	}))
-	defer upstream.Close()
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: `[{"id":"fallback-reply","name":"Fallback reply","plugin":"fallback-integration","enabled":true,"models":["auto"]}]`}))
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(savedInstances)) })
 
-	mapping := `{"channel-model":"mapped-fallback"}`
-	insertFallbackRelayTestChannel(t, model.Channel{
-		Id:           1,
-		Type:         constant.ChannelTypeOpenAI,
-		Key:          "sk-fallback",
-		Status:       common.ChannelStatusEnabled,
-		Name:         "fallback",
-		Models:       "channel-model",
-		Group:        "default",
-		BaseURL:      &upstream.URL,
-		ModelMapping: &mapping,
-	})
-	withFallbackModelSettingsForController(t, model_setting.FallbackModelSettings{
-		Models: []model_setting.FallbackModel{{
-			Name:     "auto",
-			Enabled:  true,
-			Groups:   []string{"default"},
-			Attempts: []model_setting.FallbackModelAttempt{{ChannelID: 1, Model: "channel-model"}},
-		}},
-	})
+	for _, tc := range []struct {
+		name              string
+		channelType       int
+		path              string
+		skipDisabledRoute bool
+	}{
+		{"ordinary", constant.ChannelTypeOpenAI, "/v1/chat/completions", false},
+		{"advanced custom", constant.ChannelTypeAdvancedCustom, "/v1/chat/completions", false},
+		{"advanced playground", constant.ChannelTypeAdvancedCustom, "/pg/chat/completions", false},
+		{"provider playground", constant.ChannelTypeTaskPlugin, "/pg/chat/completions", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupModelListControllerTestDB(t)
+			require.NoError(t, db.AutoMigrate(&model.Log{}, &model.Token{}))
+			require.NoError(t, db.Create(&model.User{Id: 1001, Username: "fallback-entry-user", Status: common.UserStatusEnabled, Group: "default", Quota: 1000}).Error)
+			storedQuota, err := model.GetUserQuota(1001, true)
+			require.NoError(t, err)
+			require.Equal(t, 1000, storedQuota)
+			service.InitHttpClient()
+			originalMemoryCacheEnabled := common.MemoryCacheEnabled
+			originalRetryTimes := common.RetryTimes
+			common.MemoryCacheEnabled, common.RetryTimes = false, 1
+			t.Cleanup(func() { common.MemoryCacheEnabled, common.RetryTimes = originalMemoryCacheEnabled, originalRetryTimes })
+			originalModelRatios := ratio_setting.ModelRatio2JSONString()
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"auto":0}`))
+			t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(originalModelRatios)) })
 
-	router := gin.New()
-	router.POST("/v1/chat/completions", func(c *gin.Context) {
-		common.SetContextKey(c, constant.ContextKeyUserId, 1001)
-		common.SetContextKey(c, constant.ContextKeyTokenId, 2001)
-		common.SetContextKey(c, constant.ContextKeyTokenUnlimited, true)
-		common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
-		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
-		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
-		common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
-		c.Set("token_name", "fallback-entry-test")
-	}, middleware.Distribute(), func(c *gin.Context) {
-		Relay(c, types.RelayFormatOpenAI)
-	})
+			var upstreamBodies []string
+			var upstreamKeys []string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if !assert.NoError(t, err) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				upstreamBodies = append(upstreamBodies, string(body))
+				upstreamKeys = append(upstreamKeys, r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"chatcmpl-fallback-entry-test","object":"chat.completion","created":1710000000,"model":"mapped-fallback","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+			}))
+			defer upstream.Close()
 
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"ping"}]}`))
-	request.Header.Set("Content-Type", "application/json")
-	router.ServeHTTP(recorder, request)
+			mapping := `{"channel-model":"mapped-fallback"}`
+			settings, err := common.Marshal(dto.ChannelSettings{TaskPluginKey: plugin.Meta.Key, RequestPlugins: []string{"fallback-reply"}})
+			require.NoError(t, err)
+			settingJSON := string(settings)
+			other, err := common.Marshal(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/chat/completions", UpstreamPath: "/v1/chat/completions", Models: []string{"channel-model"}}}}})
+			require.NoError(t, err)
+			channel := model.Channel{Id: 1, Type: tc.channelType, Key: "sk-fallback", Status: common.ChannelStatusEnabled, Name: "fallback", Models: "channel-model", Group: "default", BaseURL: &upstream.URL, ModelMapping: &mapping, Setting: &settingJSON, OtherSettings: string(other)}
+			attempts := []model_setting.FallbackModelAttempt{{ChannelID: 1, Model: "channel-model"}}
+			if tc.skipDisabledRoute {
+				disabled := channel
+				disabled.Key = "sk-disabled"
+				disabled.OtherSettings = `{"plugin_routes":{"/v1/chat/completions|channel-model":false}}`
+				insertFallbackRelayTestChannel(t, disabled)
+				channel.Id = 2
+				attempts = append(attempts, model_setting.FallbackModelAttempt{ChannelID: 2, Model: "channel-model"})
+			}
+			insertFallbackRelayTestChannel(t, channel)
+			withFallbackModelSettingsForController(t, model_setting.FallbackModelSettings{Models: []model_setting.FallbackModel{{Name: "auto", Enabled: true, Groups: []string{"default"}, Attempts: attempts}}})
 
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	require.Len(t, upstreamBodies, 1)
-	require.Contains(t, upstreamBodies[0], `"model":"mapped-fallback"`)
+			router := gin.New()
+			router.POST(tc.path, func(c *gin.Context) {
+				common.SetContextKey(c, constant.ContextKeyUserId, 1001)
+				common.SetContextKey(c, constant.ContextKeyTokenId, 2001)
+				common.SetContextKey(c, constant.ContextKeyTokenUnlimited, true)
+				common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
+				c.Set("token_name", "fallback-entry-test")
+			}, middleware.Distribute(), func(c *gin.Context) { Relay(c, types.RelayFormatOpenAI) })
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"auto","group":"default","messages":[{"role":"user","content":"ping"}]}`))
+			request.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.Len(t, upstreamBodies, 1)
+			assert.Equal(t, []string{"Bearer sk-fallback"}, upstreamKeys, "disabled provider routes must be skipped")
+			assert.Equal(t, "mapped-fallback", gjson.Get(upstreamBodies[0], "model").String())
+			assert.Equal(t, "***", gjson.Get(recorder.Body.String(), "choices.0.message.content").String(), "fallback must not bypass channel-bound reply plugins")
+		})
+	}
 }
 
 func TestRunFallbackRelaySendsRealEmbeddingRequestsThroughConfiguredAttempts(t *testing.T) {

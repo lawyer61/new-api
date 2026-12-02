@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
@@ -56,7 +57,9 @@ func runFallbackRelay(c *gin.Context, relayInfo *relaycommon.RelayInfo, fallback
 
 		newAPIError := setupFallbackRelayAttempt(c, relayInfo, resolved.Channel, resolved.Model)
 		if newAPIError == nil {
+			finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
 			newAPIError = handler(c, relayInfo)
+			finishReply()
 		}
 
 		if newAPIError == nil {
