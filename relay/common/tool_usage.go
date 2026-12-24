@@ -1,12 +1,12 @@
 package common
 
 import (
-	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -42,7 +42,7 @@ func (info *RelayInfo) CountBillableToolCall(itemType string, functionName strin
 
 	switch itemType {
 	case dto.BuildInCallWebSearchCall:
-		info.incrementBillableToolCall(cmp.Or(info.WebSearchBillingKey, resolveWebSearchToolName(info.ResponsesUsageInfo.BuiltInTools)))
+		info.incrementBillableToolCall(info.WebSearchToolKey())
 	case dto.BuildInCallFileSearchCall:
 		info.incrementBillableToolCall(dto.BuildInToolFileSearch)
 	case dto.BuildInCallFunctionCall, dto.BuildInCallToolUse:
@@ -112,14 +112,42 @@ func (info *RelayInfo) ensureBuiltInTools() {
 	}
 }
 
-func resolveWebSearchToolName(tools map[string]*BuildInToolInfo) string {
-	if _, ok := tools[dto.BuildInToolWebSearchPreview]; ok {
+// WebSearchToolKey respects a vendor override and maps dated tool names to
+// their price keys. Preview remains the default for undeclared tools.
+func (info *RelayInfo) WebSearchToolKey() string {
+	if info.WebSearchBillingKey != "" {
+		return info.WebSearchBillingKey
+	}
+	if info.ResponsesUsageInfo == nil {
 		return dto.BuildInToolWebSearchPreview
 	}
-	if _, ok := tools[dto.BuildInToolWebSearch]; ok {
-		return dto.BuildInToolWebSearch
+	key := dto.BuildInToolWebSearchPreview
+	for name := range info.BuiltInTools {
+		if name == dto.BuildInToolWebSearchPreview || strings.HasPrefix(name, "web_search_preview_") {
+			return dto.BuildInToolWebSearchPreview
+		}
+		if name == dto.BuildInToolWebSearch || strings.HasPrefix(name, "web_search_2") {
+			key = dto.BuildInToolWebSearch
+		}
 	}
-	return dto.BuildInToolWebSearchPreview
+	return key
+}
+
+// CountResponsesWebSearch is the JSON and streaming fallback when a provider
+// omits its count. Only the OpenAI adaptor selects these two billing keys.
+func (info *RelayInfo) CountResponsesWebSearch(item *dto.ResponsesOutput) {
+	if info == nil || item == nil {
+		return
+	}
+	switch info.WebSearchBillingKey {
+	case dto.BuildInToolWebSearch, dto.BuildInToolWebSearchPreview:
+		status := strings.TrimSpace(item.Status)
+		action := strings.TrimSpace(ojson.GetBytes(item.Action, "type").String())
+		if status != "" && !strings.EqualFold(status, "completed") || action != "" && !strings.EqualFold(action, "search") {
+			return
+		}
+	}
+	info.CountBillableToolCall(dto.BuildInCallWebSearchCall, "")
 }
 
 func (info *RelayInfo) incrementBillableToolCall(name string) {
